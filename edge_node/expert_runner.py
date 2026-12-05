@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 
 import mlx.core as mx
@@ -60,7 +61,7 @@ class Edge_Nodes:
     def __init__(self, this_node_experts):
         self.deploy(this_node_experts)
 
-    def deploy(self, assignments):
+    def deploy(self, assignments, checkpoint_source=None):
         experts = {}
         for layer_id, expert_ids in assignments.items():
             if type(layer_id) is not int or layer_id < 0:
@@ -68,9 +69,14 @@ class Edge_Nodes:
             expert_ids = tuple(dict.fromkeys(expert_ids))
             if not expert_ids:
                 continue
+            if any(type(expert_id) is not int or expert_id < 0 for expert_id in expert_ids):
+                raise ValueError(f"Expert IDs for layer {layer_id} must be nonnegative integers")
 
             checkpoint = EXPERT_DIR / f"layer_{layer_id}_experts.safetensors"
-            with safe_open(checkpoint, framework="numpy") as source:
+            checkpoint_file = (
+                checkpoint_source(checkpoint.name) if checkpoint_source else nullcontext(checkpoint)
+            )
+            with checkpoint_file as path, safe_open(path, framework="numpy") as source:
                 projections = {
                     name: source.get_slice(name)
                     for name in source.keys()
@@ -78,7 +84,7 @@ class Edge_Nodes:
                 }
                 count = projections["switch_mlp.gate_proj.weight"].get_shape()[0]
                 for expert_id in expert_ids:
-                    if type(expert_id) is not int or not 0 <= expert_id < count:
+                    if expert_id >= count:
                         raise ValueError(f"Invalid expert ID {expert_id!r} for layer {layer_id}")
                     weights = {
                         name: mx.array(tensor[expert_id])
