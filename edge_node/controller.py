@@ -8,8 +8,7 @@ import random
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
 
@@ -26,16 +25,17 @@ def event(kind, **fields):
     print(json.dumps({"event": kind, "timestamp": time.time(), **fields}), flush=True)
 
 
-def deploy(name, ip, port, assignments, timeout):
+def wait_until_ready(name, ip, port, timeout):
     deadline = time.monotonic() + timeout
     url = f"http://{ip}:{port}/"
     http = build_opener(ProxyHandler({}))
     while True:
         try:
             with http.open(url + "health", timeout=1) as response:
-                if json.load(response).get("status") != "ok":
+                health = json.load(response)
+                if health.get("status") != "ok":
                     raise ValueError("Unexpected worker health response")
-            break
+            return url, time.monotonic(), health
         except OSError as exc:
             state = docker("inspect", "--format", "{{.State.Status}} (exit {{.State.ExitCode}})", name)
             if state.startswith(("exited", "dead")):
@@ -44,27 +44,19 @@ def deploy(name, ip, port, assignments, timeout):
                 raise TimeoutError(f"Worker did not answer /health at {url}: {exc}") from exc
             time.sleep(0.5)
 
-    request = Request(url, data=("deploy " + json.dumps(assignments)).encode())
-    try:
-        with http.open(request, timeout=max(1, deadline - time.monotonic())) as response:
-            result = json.load(response)
-    except HTTPError as exc:
-        with exc:
-            detail = exc.read(4096).decode(errors="replace")
-        raise RuntimeError(f"Deployment returned HTTP {exc.code}: {detail}") from exc
-    expected = sum(len(set(ids)) for ids in assignments.values())
-    if result.get("deployed_experts") != expected:
-        raise RuntimeError(f"Expected {expected} deployed experts, got {result}")
-    return url, time.monotonic()
 
-
-def start_worker(name, config, profile):
+def start_worker(name, config, profile, max_flops):
     memory = f"{profile['memory_mib']}m"
     ip = config["publish_ip"]
+    device = config.get("gpu_device")
+    gpu_args = ["--device", f"{device}:{device}:rw"] if device else []
     docker(
         "run", "--detach", "--name", name,
         "--cpus", str(profile["cpus"]), "--memory", memory, "--memory-swap", memory,
         "--publish", f"{ip}::{PORT}", "--env", f"EDGE_RELEASE={config['release']}",
+        "--env", f"EDGE_MAX_FLOPS={max_flops}",
+        "--env", f"EDGE_DEVICE={'vulkan' if device else 'cpu'}",
+        *gpu_args,
         config["image"],
     )
     port = int(docker("port", name, f"{PORT}/tcp").splitlines()[0].rsplit(":", 1)[1])
@@ -96,10 +88,15 @@ def worker_logs(name):
 
 def run(config):
     profiles = config["profiles"]
-    deployments = config["deployments"]
+    workload_limits = config["max_estimated_flops_choices"]
     max_nodes = config["max_nodes"]
-    if not 1 <= max_nodes <= len(deployments):
-        raise ValueError("max_nodes must be positive and at most the number of deployments")
+    device = config.get("gpu_device")
+    if device and not Path(device).is_char_device():
+        raise ValueError(f"Vulkan render device not found: {device}. Check ls /dev/dri/renderD*.")
+    if type(max_nodes) is not int or max_nodes < 1:
+        raise ValueError("max_nodes must be a positive integer")
+    if not workload_limits or any(type(limit) is not int or limit <= 0 for limit in workload_limits):
+        raise ValueError("max_estimated_flops_choices must contain positive integers")
     if not profiles or any(
         profile["weight"] <= 0 or profile["cpus"] <= 0 or profile["memory_mib"] <= 0
         for profile in profiles
@@ -109,8 +106,8 @@ def run(config):
         low, high = config[field]
         if not 0 < low <= high:
             raise ValueError(f"{field} must contain two positive bounds in increasing order")
-    if config["duration_seconds"] <= 0 or config["deployment_timeout_seconds"] <= 0:
-        raise ValueError("The experiment and deployment timeouts must be positive")
+    if config["duration_seconds"] <= 0 or config["startup_timeout_seconds"] <= 0:
+        raise ValueError("The experiment duration and startup timeout must be positive")
 
     rng = random.Random(config["seed"])
     weights = [profile["weight"] for profile in profiles]
@@ -124,20 +121,23 @@ def run(config):
     with ThreadPoolExecutor(max_workers=max_nodes) as pool:
         try:
             while (now := time.monotonic()) < end:
-                for name, (future, lifetime, slot) in list(pending.items()):
+                for name, (future, lifetime, max_flops) in list(pending.items()):
                     if not future.done():
                         continue
                     del pending[name]
                     try:
-                        url, ready_at = future.result()
+                        url, ready_at, health = future.result()
+                        if device and (health.get("backend") != "vulkan" or not health.get("adapter")):
+                            raise RuntimeError("Worker did not report a Vulkan GPU adapter")
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                        event("deployment_failed", node=name, error=str(exc), logs=worker_logs(name))
+                        event("startup_failed", node=name, error=str(exc), logs=worker_logs(name))
                         if remove_worker(name):
                             owned.discard(name)
                     else:
-                        active[name] = (ready_at + lifetime, slot)
-                        event("ready", node=name, url=url, assignments=deployments[slot])
-                for name, (expires_at, _) in list(active.items()):
+                        active[name] = ready_at + lifetime
+                        event("ready", node=name, url=url, max_estimated_flops=max_flops,
+                              backend=health.get("backend"), adapter=health.get("adapter"))
+                for name, expires_at in list(active.items()):
                     if now >= expires_at:
                         event("leaving", node=name, reason="lifetime_expired")
                         if remove_worker(name):
@@ -149,15 +149,12 @@ def run(config):
                     if len(active) + len(pending) < max_nodes:
                         profile = rng.choices(profiles, weights=weights, k=1)[0]
                         lifetime = rng.uniform(*config["lifetime_seconds"])
-                        occupied = {slot for _, slot in active.values()} | {
-                            slot for _, _, slot in pending.values()
-                        }
-                        slot = next(i for i in range(len(deployments)) if i not in occupied)
+                        max_flops = rng.choice(workload_limits)
                         sequence += 1
                         name = f"edge-{run_id}-{sequence}"
                         owned.add(name)
                         try:
-                            ip, port = start_worker(name, config, profile)
+                            ip, port = start_worker(name, config, profile, max_flops)
                         except (OSError, ValueError, subprocess.SubprocessError) as exc:
                             error = getattr(exc, "stderr", None) or str(exc)
                             event("startup_failed", node=name, error=error.strip(), logs=worker_logs(name))
@@ -166,13 +163,12 @@ def run(config):
                         else:
                             event(
                                 "starting", node=name, profile=profile,
-                                lifetime_seconds=round(lifetime, 2), assignments=deployments[slot],
+                                lifetime_seconds=round(lifetime, 2), max_estimated_flops=max_flops,
                             )
                             future = pool.submit(
-                                deploy, name, ip, port, deployments[slot],
-                                config["deployment_timeout_seconds"],
+                                wait_until_ready, name, ip, port, config["startup_timeout_seconds"],
                             )
-                            pending[name] = (future, lifetime, slot)
+                            pending[name] = (future, lifetime, max_flops)
                 time.sleep(0.25)
         except KeyboardInterrupt:
             pass

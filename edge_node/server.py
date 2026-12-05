@@ -89,7 +89,11 @@ DEFAULT_MAX_FLOPS = 40_000_000
 class Server(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, {"status": "ok"})
+            self.reply(200, {
+                "status": "ok",
+                "backend": self.server.backend,
+                "adapter": getattr(self.server.edge_node, "adapter_name", None),
+            })
         else:
             self.reply(404, {"error": "Unknown endpoint"})
 
@@ -133,7 +137,12 @@ class Server(BaseHTTPRequestHandler):
                     })
                     return
 
-                rows = mx.array(hidden_states, dtype=mx.float16)
+                if self.server.backend == "vulkan":
+                    import numpy as np
+
+                    rows = np.asarray(hidden_states, dtype=np.float16)
+                else:
+                    rows = mx.array(hidden_states, dtype=mx.float16)
                 if rows.ndim != 2:
                     raise ValueError("Provide one hidden-state row per expert ID")
                 outputs = node.run_routed_experts(data["layer_id"], rows, expert_ids)
@@ -167,12 +176,25 @@ def main():
     if max_flops <= 0:
         parser.error("EDGE_MAX_FLOPS must be a positive integer")
 
-    if os.environ.get("EDGE_DEVICE") == "cpu":
-        mx.set_default_device(mx.cpu)
-        mx.disable_compile()
+    backend = os.environ.get("EDGE_DEVICE", "mlx")
+    if backend == "vulkan":
+        if __package__:
+            from .vulkan_runner import VulkanEdgeNode
+        else:
+            from vulkan_runner import VulkanEdgeNode
+        node = VulkanEdgeNode()
+        print(f"Vulkan adapter: {node.adapter_name}", flush=True)
+    elif backend in ("cpu", "mlx"):
+        if backend == "cpu":
+            mx.set_default_device(mx.cpu)
+            mx.disable_compile()
+        node = Edge_Nodes({})
+    else:
+        parser.error("EDGE_DEVICE must be vulkan, cpu, or mlx")
 
     with HTTPServer((args.bind, args.port), Server) as server:
-        server.edge_node = Edge_Nodes({})
+        server.edge_node = node
+        server.backend = backend
         server.checkpoint_source = ReleaseWeights(
             args.release, os.environ.get("EDGE_GITHUB_TOKEN")
         ).checkpoint

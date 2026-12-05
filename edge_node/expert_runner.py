@@ -87,15 +87,19 @@ class Edge_Nodes:
                     if expert_id >= count:
                         raise ValueError(f"Invalid expert ID {expert_id!r} for layer {layer_id}")
                     weights = {
-                        name: mx.array(tensor[expert_id])
+                        name: tensor[expert_id]
                         for name, tensor in projections.items()
                     }
-                    mx.eval(*weights.values())
-                    experts[layer_id, expert_id] = Expert(
-                        layer_id, expert_id, expert_weights=weights
+                    experts[layer_id, expert_id] = self._create_deployed_expert(
+                        layer_id, expert_id, weights
                     )
 
         self.experts = experts
+
+    def _create_deployed_expert(self, layer_id, expert_id, weights):
+        arrays = {name: mx.array(weight) for name, weight in weights.items()}
+        mx.eval(*arrays.values())
+        return Expert(layer_id, expert_id, expert_weights=arrays)
 
     def add_layer(self, layer_id, expert_ids, saved_weights=None):
         if saved_weights is None:
