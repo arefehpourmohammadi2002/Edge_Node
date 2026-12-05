@@ -87,6 +87,12 @@ DEFAULT_MAX_FLOPS = 40_000_000
 
 
 class Server(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "ok"})
+        else:
+            self.reply(404, {"error": "Unknown endpoint"})
+
     def do_POST(self):
         try:
             size = int(self.headers.get("Content-Length", "0"))

@@ -5,10 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import random
-import socket
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -26,22 +26,32 @@ def event(kind, **fields):
     print(json.dumps({"event": kind, "timestamp": time.time(), **fields}), flush=True)
 
 
-def deploy(ip, port, assignments, timeout):
+def deploy(name, ip, port, assignments, timeout):
     deadline = time.monotonic() + timeout
+    url = f"http://{ip}:{port}/"
+    http = build_opener(ProxyHandler({}))
     while True:
         try:
-            with socket.create_connection((ip, port), timeout=1):
-                break
-        except OSError:
+            with http.open(url + "health", timeout=1) as response:
+                if json.load(response).get("status") != "ok":
+                    raise ValueError("Unexpected worker health response")
+            break
+        except OSError as exc:
+            state = docker("inspect", "--format", "{{.State.Status}} (exit {{.State.ExitCode}})", name)
+            if state.startswith(("exited", "dead")):
+                raise RuntimeError(f"Worker {state} before becoming ready") from exc
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Worker did not listen on {ip}:{port}") from None
-            time.sleep(0.25)
+                raise TimeoutError(f"Worker did not answer /health at {url}: {exc}") from exc
+            time.sleep(0.5)
 
-    url = f"http://{ip}:{port}/"
     request = Request(url, data=("deploy " + json.dumps(assignments)).encode())
-    http = build_opener(ProxyHandler({}))
-    with http.open(request, timeout=max(1, deadline - time.monotonic())) as response:
-        result = json.load(response)
+    try:
+        with http.open(request, timeout=max(1, deadline - time.monotonic())) as response:
+            result = json.load(response)
+    except HTTPError as exc:
+        with exc:
+            detail = exc.read(4096).decode(errors="replace")
+        raise RuntimeError(f"Deployment returned HTTP {exc.code}: {detail}") from exc
     expected = sum(len(set(ids)) for ids in assignments.values())
     if result.get("deployed_experts") != expected:
         raise RuntimeError(f"Expected {expected} deployed experts, got {result}")
@@ -52,7 +62,7 @@ def start_worker(name, config, profile):
     memory = f"{profile['memory_mib']}m"
     ip = config["publish_ip"]
     docker(
-        "run", "--detach", "--rm", "--name", name,
+        "run", "--detach", "--name", name,
         "--cpus", str(profile["cpus"]), "--memory", memory, "--memory-swap", memory,
         "--publish", f"{ip}::{PORT}", "--env", f"EDGE_RELEASE={config['release']}",
         config["image"],
@@ -72,6 +82,16 @@ def remove_worker(name):
         event("cleanup_failed", node=name, error=str(exc))
         return False
     return True
+
+
+def worker_logs(name):
+    try:
+        return subprocess.run(
+            ["docker", "logs", "--tail", "30", name], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
 
 
 def run(config):
@@ -110,8 +130,8 @@ def run(config):
                     del pending[name]
                     try:
                         url, ready_at = future.result()
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        event("deployment_failed", node=name, error=str(exc))
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                        event("deployment_failed", node=name, error=str(exc), logs=worker_logs(name))
                         if remove_worker(name):
                             owned.discard(name)
                     else:
@@ -140,7 +160,7 @@ def run(config):
                             ip, port = start_worker(name, config, profile)
                         except (OSError, ValueError, subprocess.SubprocessError) as exc:
                             error = getattr(exc, "stderr", None) or str(exc)
-                            event("startup_failed", node=name, error=error.strip())
+                            event("startup_failed", node=name, error=error.strip(), logs=worker_logs(name))
                             if remove_worker(name):
                                 owned.discard(name)
                         else:
@@ -149,7 +169,7 @@ def run(config):
                                 lifetime_seconds=round(lifetime, 2), assignments=deployments[slot],
                             )
                             future = pool.submit(
-                                deploy, ip, port, deployments[slot],
+                                deploy, name, ip, port, deployments[slot],
                                 config["deployment_timeout_seconds"],
                             )
                             pending[name] = (future, lifetime, slot)
