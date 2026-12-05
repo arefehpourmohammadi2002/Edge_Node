@@ -6,8 +6,9 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import mlx.core as mx
 
@@ -163,6 +164,24 @@ class Server(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def announce_node(registry_url, details, stop):
+    http = build_opener(ProxyHandler({}))
+    payload = json.dumps(details).encode("utf-8")
+    registered = None
+    while not stop.is_set():
+        request = Request(registry_url, data=payload, headers={"Content-Type": "application/json"})
+        try:
+            with http.open(request, timeout=3):
+                if registered is not True:
+                    print(f"Announced {details['node_id']} to {registry_url}", flush=True)
+            registered = True
+        except OSError as exc:
+            if registered is not False:
+                print(f"Cannot announce node to {registry_url}: {exc}", flush=True)
+            registered = False
+        stop.wait(5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bind", default="127.0.0.1")
@@ -200,7 +219,22 @@ def main():
         ).checkpoint
         server.max_estimated_flops = max_flops
         print(f"Listening on http://{args.bind}:{server.server_port}", flush=True)
-        server.serve_forever()
+        stop = Event()
+        if registry_url := os.environ.get("EDGE_REGISTRY_URL"):
+            details = {
+                "node_id": os.environ["EDGE_NODE_ID"],
+                "url": os.environ["EDGE_NODE_URL"],
+                "cpus": float(os.environ["EDGE_CPUS"]),
+                "memory_mib": int(os.environ["EDGE_MEMORY_MIB"]),
+                "backend": backend,
+                "adapter": getattr(node, "adapter_name", None),
+                "max_estimated_flops": max_flops,
+            }
+            Thread(target=announce_node, args=(registry_url, details, stop), daemon=True).start()
+        try:
+            server.serve_forever()
+        finally:
+            stop.set()
 
 
 if __name__ == "__main__":

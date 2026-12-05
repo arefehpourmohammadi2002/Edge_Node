@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import random
+import socket
 import subprocess
 import sys
 import time
@@ -50,13 +51,27 @@ def start_worker(name, config, profile, max_flops):
     ip = config["publish_ip"]
     device = config.get("gpu_device")
     gpu_args = ["--device", f"{device}:{device}:rw"] if device else []
+    registry_args = []
+    published_port = ""
+    if registry_url := config.get("registry_url"):
+        # The worker needs to know its externally reachable address at startup.
+        with socket.socket() as port_probe:
+            port_probe.bind((ip, 0))
+            published_port = str(port_probe.getsockname()[1])
+        registry_args = [
+            "--env", f"EDGE_REGISTRY_URL={registry_url}",
+            "--env", f"EDGE_NODE_ID={name}",
+            "--env", f"EDGE_NODE_URL=http://{ip}:{published_port}/",
+            "--env", f"EDGE_CPUS={profile['cpus']}",
+            "--env", f"EDGE_MEMORY_MIB={profile['memory_mib']}",
+        ]
     docker(
         "run", "--detach", "--name", name,
         "--cpus", str(profile["cpus"]), "--memory", memory, "--memory-swap", memory,
-        "--publish", f"{ip}::{PORT}", "--env", f"EDGE_RELEASE={config['release']}",
+        "--publish", f"{ip}:{published_port}:{PORT}", "--env", f"EDGE_RELEASE={config['release']}",
         "--env", f"EDGE_MAX_FLOPS={max_flops}",
         "--env", f"EDGE_DEVICE={'vulkan' if device else 'cpu'}",
-        *gpu_args,
+        *gpu_args, *registry_args,
         config["image"],
     )
     port = int(docker("port", name, f"{PORT}/tcp").splitlines()[0].rsplit(":", 1)[1])
@@ -90,6 +105,8 @@ def run(config):
     profiles = config["profiles"]
     workload_limits = config["max_estimated_flops_choices"]
     max_nodes = config["max_nodes"]
+    if config.get("registry_url") and config["publish_ip"] in ("127.0.0.1", "0.0.0.0"):
+        raise ValueError("Set publish_ip to the Ubuntu VM's private IP when using the registry")
     device = config.get("gpu_device")
     if device and not Path(device).is_char_device():
         raise ValueError(f"Vulkan render device not found: {device}. Check ls /dev/dri/renderD*.")
