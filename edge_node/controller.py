@@ -1,0 +1,178 @@
+"""Run a seeded experiment with short-lived Docker expert workers."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import random
+import socket
+import subprocess
+import sys
+import time
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+
+PORT = 8000
+
+
+def docker(*args):
+    return subprocess.run(
+        ["docker", *args], check=True, capture_output=True, text=True, timeout=30
+    ).stdout.strip()
+
+
+def event(kind, **fields):
+    print(json.dumps({"event": kind, "timestamp": time.time(), **fields}), flush=True)
+
+
+def deploy(ip, port, assignments, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((ip, port), timeout=1):
+                break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Worker did not listen on {ip}:{port}") from None
+            time.sleep(0.25)
+
+    url = f"http://{ip}:{port}/"
+    request = Request(url, data=("deploy " + json.dumps(assignments)).encode())
+    http = build_opener(ProxyHandler({}))
+    with http.open(request, timeout=max(1, deadline - time.monotonic())) as response:
+        result = json.load(response)
+    expected = sum(len(set(ids)) for ids in assignments.values())
+    if result.get("deployed_experts") != expected:
+        raise RuntimeError(f"Expected {expected} deployed experts, got {result}")
+    return url, time.monotonic()
+
+
+def start_worker(name, config, profile):
+    memory = f"{profile['memory_mib']}m"
+    ip = config["publish_ip"]
+    docker(
+        "run", "--detach", "--rm", "--name", name,
+        "--cpus", str(profile["cpus"]), "--memory", memory, "--memory-swap", memory,
+        "--publish", f"{ip}::{PORT}", "--env", f"EDGE_RELEASE={config['release']}",
+        config["image"],
+    )
+    port = int(docker("port", name, f"{PORT}/tcp").splitlines()[0].rsplit(":", 1)[1])
+    return "127.0.0.1" if ip == "0.0.0.0" else ip, port
+
+
+def remove_worker(name):
+    try:
+        docker("rm", "-f", name)
+    except subprocess.CalledProcessError as exc:
+        if "No such container" not in exc.stderr:
+            event("cleanup_failed", node=name, error=exc.stderr.strip())
+            return False
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        event("cleanup_failed", node=name, error=str(exc))
+        return False
+    return True
+
+
+def run(config):
+    profiles = config["profiles"]
+    deployments = config["deployments"]
+    max_nodes = config["max_nodes"]
+    if not 1 <= max_nodes <= len(deployments):
+        raise ValueError("max_nodes must be positive and at most the number of deployments")
+    if not profiles or any(
+        profile["weight"] <= 0 or profile["cpus"] <= 0 or profile["memory_mib"] <= 0
+        for profile in profiles
+    ):
+        raise ValueError("Profiles need positive weights, CPU quotas, and memory limits")
+    for field in ("arrival_seconds", "lifetime_seconds"):
+        low, high = config[field]
+        if not 0 < low <= high:
+            raise ValueError(f"{field} must contain two positive bounds in increasing order")
+    if config["duration_seconds"] <= 0 or config["deployment_timeout_seconds"] <= 0:
+        raise ValueError("The experiment and deployment timeouts must be positive")
+
+    rng = random.Random(config["seed"])
+    weights = [profile["weight"] for profile in profiles]
+    run_id = uuid4().hex[:8]
+    sequence = 0
+    active = {}
+    pending = {}
+    owned = set()
+    next_arrival = time.monotonic()
+    end = next_arrival + config["duration_seconds"]
+    with ThreadPoolExecutor(max_workers=max_nodes) as pool:
+        try:
+            while (now := time.monotonic()) < end:
+                for name, (future, lifetime, slot) in list(pending.items()):
+                    if not future.done():
+                        continue
+                    del pending[name]
+                    try:
+                        url, ready_at = future.result()
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        event("deployment_failed", node=name, error=str(exc))
+                        if remove_worker(name):
+                            owned.discard(name)
+                    else:
+                        active[name] = (ready_at + lifetime, slot)
+                        event("ready", node=name, url=url, assignments=deployments[slot])
+                for name, (expires_at, _) in list(active.items()):
+                    if now >= expires_at:
+                        event("leaving", node=name, reason="lifetime_expired")
+                        if remove_worker(name):
+                            owned.discard(name)
+                        del active[name]
+
+                if now >= next_arrival:
+                    next_arrival = now + rng.uniform(*config["arrival_seconds"])
+                    if len(active) + len(pending) < max_nodes:
+                        profile = rng.choices(profiles, weights=weights, k=1)[0]
+                        lifetime = rng.uniform(*config["lifetime_seconds"])
+                        occupied = {slot for _, slot in active.values()} | {
+                            slot for _, _, slot in pending.values()
+                        }
+                        slot = next(i for i in range(len(deployments)) if i not in occupied)
+                        sequence += 1
+                        name = f"edge-{run_id}-{sequence}"
+                        owned.add(name)
+                        try:
+                            ip, port = start_worker(name, config, profile)
+                        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                            error = getattr(exc, "stderr", None) or str(exc)
+                            event("startup_failed", node=name, error=error.strip())
+                            if remove_worker(name):
+                                owned.discard(name)
+                        else:
+                            event(
+                                "starting", node=name, profile=profile,
+                                lifetime_seconds=round(lifetime, 2), assignments=deployments[slot],
+                            )
+                            future = pool.submit(
+                                deploy, ip, port, deployments[slot],
+                                config["deployment_timeout_seconds"],
+                            )
+                            pending[name] = (future, lifetime, slot)
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for name in active:
+                event("leaving", node=name, reason="experiment_ended")
+            for name in sorted(owned):
+                remove_worker(name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", nargs="?", type=Path,
+                        default=Path(__file__).with_name("experiment.json"))
+    args = parser.parse_args()
+    try:
+        run(json.loads(args.config.read_text()))
+    except (OSError, ValueError, KeyError) as exc:
+        sys.exit(str(exc))
+
+
+if __name__ == "__main__":
+    main()
