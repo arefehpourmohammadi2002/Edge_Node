@@ -3,10 +3,12 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import sleep
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
@@ -94,16 +96,19 @@ class Server(BaseHTTPRequestHandler):
                 "status": "ok",
                 "backend": self.server.backend,
                 "adapter": getattr(self.server.edge_node, "adapter_name", None),
+                "bandwidth_mbps": self.server.bandwidth_mbps,
             })
         else:
             self.reply(404, {"error": "Unknown endpoint"})
 
     def do_POST(self):
+        use_request = False
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if size <= 0:
                 raise ValueError("Expected a request body")
-            message = self.rfile.read(size).decode("utf-8").strip()
+            body = self.rfile.read(size)
+            message = body.decode("utf-8").strip()
             command, _, payload = message.partition(" ")
             node = self.server.edge_node
 
@@ -116,8 +121,10 @@ class Server(BaseHTTPRequestHandler):
                 node.deploy(assignments, checkpoint_source=source)
                 self.reply(200, {"deployed_experts": len(node.experts)})
             elif command == "use":
+                use_request = True
+                self._transfer_delay(len(body))
                 if not node.experts:
-                    self.reply(409, {"error": "No experts are deployed"})
+                    self.reply(409, {"error": "No experts are deployed"}, simulate_transfer=True)
                     return
                 data = json.loads(payload)
                 expert_ids = data["expert_ids"]
@@ -135,7 +142,7 @@ class Server(BaseHTTPRequestHandler):
                         "error": "Request exceeds this node's workload limit",
                         "estimated_flops": estimated_flops,
                         "limit_flops": limit_flops,
-                    })
+                    }, simulate_transfer=True)
                     return
 
                 if self.server.backend == "vulkan":
@@ -147,16 +154,23 @@ class Server(BaseHTTPRequestHandler):
                 if rows.ndim != 2:
                     raise ValueError("Provide one hidden-state row per expert ID")
                 outputs = node.run_routed_experts(data["layer_id"], rows, expert_ids)
-                self.reply(200, {"outputs": outputs.tolist()})
+                self.reply(200, {"outputs": outputs.tolist()}, simulate_transfer=True)
             else:
                 self.reply(400, {"error": "Expected deploy or use"})
         except ReleaseDownloadError as exc:
             self.reply(502, {"error": str(exc)})
         except (ValueError, TypeError, KeyError, FileNotFoundError) as exc:
-            self.reply(400, {"error": str(exc)})
+            self.reply(400, {"error": str(exc)}, simulate_transfer=use_request)
 
-    def reply(self, status, result):
+    def _transfer_delay(self, size_bytes):
+        bandwidth_mbps = self.server.bandwidth_mbps
+        if bandwidth_mbps:
+            sleep(size_bytes * 8 / (bandwidth_mbps * 1_000_000))
+
+    def reply(self, status, result, *, simulate_transfer=False):
         body = json.dumps(result, allow_nan=False).encode("utf-8")
+        if simulate_transfer:
+            self._transfer_delay(len(body))
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -194,6 +208,12 @@ def main():
         parser.error("EDGE_MAX_FLOPS must be a positive integer")
     if max_flops <= 0:
         parser.error("EDGE_MAX_FLOPS must be a positive integer")
+    try:
+        bandwidth_mbps = float(os.environ.get("EDGE_BANDWIDTH_MBPS", "0"))
+    except ValueError:
+        parser.error("EDGE_BANDWIDTH_MBPS must be a finite nonnegative rate")
+    if not math.isfinite(bandwidth_mbps) or bandwidth_mbps < 0:
+        parser.error("EDGE_BANDWIDTH_MBPS must be a finite nonnegative rate")
 
     backend = os.environ.get("EDGE_DEVICE", "mlx")
     if backend == "vulkan":
@@ -218,6 +238,7 @@ def main():
             args.release, os.environ.get("EDGE_GITHUB_TOKEN")
         ).checkpoint
         server.max_estimated_flops = max_flops
+        server.bandwidth_mbps = bandwidth_mbps
         print(f"Listening on http://{args.bind}:{server.server_port}", flush=True)
         stop = Event()
         if registry_url := os.environ.get("EDGE_REGISTRY_URL"):
@@ -229,6 +250,7 @@ def main():
                 "backend": backend,
                 "adapter": getattr(node, "adapter_name", None),
                 "max_estimated_flops": max_flops,
+                "bandwidth_mbps": bandwidth_mbps,
             }
             Thread(target=announce_node, args=(registry_url, details, stop), daemon=True).start()
         try:
